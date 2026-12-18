@@ -1,0 +1,312 @@
+"""
+Mapeador de jornadas a partir dos cards de "Contratar".
+
+Para cada card/CTA de contratação encontrado nas páginas iniciais:
+  1. abre uma sessão limpa do navegador
+  2. guarda o texto do card (nome do plano, preço, benefícios)
+  3. clica e segue o fluxo pelos botões "Continuar / Próximo / Avançar"
+  4. registra cada passo (URL, título, campos do formulário, print)
+  5. classifica a jornada: produto (pré, controle, pós, fibra, TV, combo)
+     e movimento (alta, portabilidade, migração, troca de aparelho)
+
+O script NUNCA preenche dados pessoais e NUNCA clica em botões de
+finalizar/pagar: ele para quando o formulário exige dados ou chega no fim.
+
+Uso:
+  python mapear_jornadas.py https://www.site.com.br/ https://www.site.com.br/planos
+Saída (pasta ./saida):
+  jornadas.json, jornadas.csv, jornadas.mmd (fluxograma Mermaid), prints/
+"""
+
+import asyncio
+import csv
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse
+
+from playwright.async_api import async_playwright
+
+# ---------------------------------------------------------------- ajustes
+SAIDA = os.environ.get("SAIDA", "saida")
+MAX_PASSOS = int(os.environ.get("MAX_PASSOS", "8"))
+PAUSA_SEG = float(os.environ.get("PAUSA_SEG", "2"))      # pausa entre ações (seja educado com o site)
+MAX_CTAS = int(os.environ.get("MAX_CTAS", "200"))
+HEADLESS = os.environ.get("HEADLESS", "1") != "0"
+
+CTA_RE = re.compile(r"\b(contratar|contrate|assinar|assine|quero|eu quero|comprar|compre|aproveitar|aproveite|escolher|escolha|pedir|pe[cç]a j[aá])\b", re.I)
+PROXIMO_RE = re.compile(r"\b(continuar|pr[oó]ximo|avan[cç]ar|seguir|prosseguir|ir para|confirmar plano|escolher este)\b", re.I)
+PARAR_RE = re.compile(r"\b(finalizar|pagar|concluir|confirmar pedido|confirmar compra|enviar pedido|assinar contrato)\b", re.I)
+
+PRODUTOS = {
+    "fibra":    r"\bfibra\b|banda larga|internet (residencial|em casa|fixa)|\d+\s?(mega|mb|giga|gb)\b(?!.*(5g|4g|celular))",
+    "pos":      r"p[oó]s[\s-]?pago|\bp[oó]s\b",
+    "controle": r"\bcontrole\b",
+    "pre":      r"pr[eé][\s-]?pago|\bpr[eé]\b|recarga",
+    "tv":       r"\btv\b|televis[aã]o|canais",
+    "fixo":     r"telefone fixo|\bfixo\b",
+}
+MOVIMENTOS = {
+    "portabilidade": r"portabilidade|trazer (o |seu |meu )?n[uú]mero|traga seu n[uú]mero|manter (o |seu )?n[uú]mero|outra operadora",
+    "migracao":      r"migra[cç][aã]o|migrar|mudar (de |o )?plano|trocar (de |o )?plano|j[aá] (sou|é) cliente|upgrade",
+    "troca":         r"troca de aparelho|trocar (de )?(celular|aparelho)|novo (celular|aparelho|smartphone)|comprar (celular|aparelho)",
+    "alta":          r"novo n[uú]mero|n[uú]mero novo|nova linha|novo chip|chip novo|ainda n[aã]o (sou|é) cliente",
+}
+
+
+def classificar(texto: str) -> dict:
+    t = texto.lower()
+    produtos = [p for p, rx in PRODUTOS.items() if re.search(rx, t)]
+    # "controle" e "pré" costumam aparecer como menção em páginas de pós; prioriza o mais específico
+    if "pos" in produtos and "controle" in produtos and re.search(r"\bcontrole\b", t[:400]) is None:
+        produtos.remove("controle")
+    movimentos = [m for m, rx in MOVIMENTOS.items() if re.search(rx, t)]
+    if not movimentos:
+        movimentos = ["alta (presumida)"]
+    tipo_produto = " + ".join(produtos) if produtos else "indefinido"
+    if len(produtos) > 1:
+        tipo_produto = "combo: " + tipo_produto
+    return {"produto": tipo_produto, "movimento": " / ".join(movimentos)}
+
+
+JS_TEXTO_CARD = """
+(el) => {
+  // sobe na árvore até achar um bloco com preço (o "card")
+  let n = el;
+  for (let i = 0; i < 8 && n; i++) {
+    const t = (n.innerText || '').trim();
+    if (/R\\$\\s?\\d/.test(t) && t.length < 2000) return t;
+    n = n.parentElement;
+  }
+  return (el.closest('section,article,li,div')?.innerText || el.innerText || '').slice(0, 1500);
+}
+"""
+
+JS_CAMPOS = """
+() => Array.from(document.querySelectorAll('input,select,textarea'))
+  .filter(e => e.offsetParent !== null && e.type !== 'hidden')
+  .map(e => {
+    const lab = e.labels && e.labels[0] ? e.labels[0].innerText : '';
+    return (lab || e.placeholder || e.name || e.id || e.type || '').trim().slice(0, 60)
+      + (e.required ? '*' : '');
+  })
+"""
+
+
+async def fechar_banner_cookies(page):
+    # recusa/fecha banners de cookie de forma conservadora (prefere "rejeitar")
+    for rx in [r"rejeitar|recusar|somente (os )?necess[aá]rios", r"fechar|entendi|ok"]:
+        try:
+            btn = page.get_by_role("button", name=re.compile(rx, re.I)).first
+            if await btn.is_visible(timeout=1000):
+                await btn.click(timeout=2000)
+                return
+        except Exception:
+            pass
+
+
+async def listar_ctas(page):
+    ctas, vistos = [], set()
+    els = page.locator("a, button, [role=button]")
+    total = await els.count()
+    for i in range(total):
+        el = els.nth(i)
+        try:
+            if not await el.is_visible():
+                continue
+            txt = (await el.inner_text()).strip()
+        except Exception:
+            continue
+        if not txt or len(txt) > 60 or not CTA_RE.search(txt):
+            continue
+        href = await el.get_attribute("href") or ""
+        card = await el.evaluate(JS_TEXTO_CARD)
+        chave = (txt.lower(), href, card[:120])
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        ctas.append({"indice_dom": i, "texto_cta": txt, "href": href, "texto_card": card})
+    return ctas
+
+
+async def registrar_passo(page, jid, n):
+    os.makedirs(f"{SAIDA}/prints", exist_ok=True)
+    arq = f"{SAIDA}/prints/j{jid:03d}_p{n:02d}.png"
+    try:
+        await page.screenshot(path=arq, full_page=True, timeout=15000)
+    except Exception:
+        arq = ""
+    h1 = ""
+    try:
+        h1 = (await page.locator("h1").first.inner_text(timeout=1500)).strip()
+    except Exception:
+        pass
+    campos = []
+    try:
+        campos = await page.evaluate(JS_CAMPOS)
+    except Exception:
+        pass
+    texto = ""
+    try:
+        texto = (await page.locator("body").inner_text(timeout=3000))[:3000]
+    except Exception:
+        pass
+    return {"passo": n, "url": page.url, "titulo": await page.title(), "h1": h1,
+            "campos": campos, "print": arq, "_texto": texto}
+
+
+async def achar_proximo(page):
+    botoes = page.locator("a, button, [role=button], input[type=submit]")
+    for i in range(await botoes.count()):
+        b = botoes.nth(i)
+        try:
+            if not await b.is_visible() or not await b.is_enabled():
+                continue
+            txt = (await b.inner_text()).strip() or (await b.get_attribute("value") or "")
+        except Exception:
+            continue
+        if PARAR_RE.search(txt):
+            continue
+        if PROXIMO_RE.search(txt) or CTA_RE.search(txt):
+            return b, txt
+    return None, ""
+
+
+async def seguir_jornada(browser, url_inicio, cta, jid):
+    ctx = await browser.new_context(locale="pt-BR", viewport={"width": 1366, "height": 900},
+                                    user_agent="Mozilla/5.0 (X11; Linux x86_64) MapeadorJornadas/1.0")
+    page = await ctx.new_page()
+    passos, motivo_fim = [], ""
+    try:
+        await page.goto(url_inicio, wait_until="domcontentloaded", timeout=45000)
+        await page.wait_for_timeout(PAUSA_SEG * 1000)
+        await fechar_banner_cookies(page)
+        el = page.locator("a, button, [role=button]").nth(cta["indice_dom"])
+
+        # o clique pode abrir nova aba
+        try:
+            async with ctx.expect_page(timeout=4000) as nova:
+                await el.click(timeout=8000)
+            page = await nova.value
+        except Exception:
+            pass
+        await page.wait_for_load_state("domcontentloaded")
+        await page.wait_for_timeout(PAUSA_SEG * 1000)
+
+        for n in range(1, MAX_PASSOS + 1):
+            passo = await registrar_passo(page, jid, n)
+            passos.append(passo)
+            obrigatorios = [c for c in passo["campos"] if c.endswith("*")]
+            if obrigatorios:
+                motivo_fim = "formulário pede dados (não preenchido)"
+                break
+            btn, txt = await achar_proximo(page)
+            if not btn:
+                motivo_fim = "sem botão de avançar"
+                break
+            antes = (page.url, passo["_texto"][:500])
+            await btn.click(timeout=8000)
+            await page.wait_for_timeout(PAUSA_SEG * 1000)
+            depois_txt = ""
+            try:
+                depois_txt = (await page.locator("body").inner_text(timeout=3000))[:500]
+            except Exception:
+                pass
+            if (page.url, depois_txt) == antes:
+                motivo_fim = f"clique em '{txt}' não mudou a página"
+                break
+        else:
+            motivo_fim = "limite de passos"
+    except Exception as e:
+        motivo_fim = f"erro: {type(e).__name__}: {str(e)[:120]}"
+    finally:
+        await ctx.close()
+
+    texto_total = " ".join([cta["texto_cta"], cta["texto_card"], cta["href"]] +
+                           [p["url"] + " " + p["titulo"] + " " + p["h1"] + " " + p["_texto"] for p in passos])
+    # o card pesa mais na classificação de produto; o fluxo pesa no movimento
+    cls_card = classificar(cta["texto_card"] + " " + cta["texto_cta"])
+    cls_fluxo = classificar(texto_total)
+    produto = cls_card["produto"] if cls_card["produto"] != "indefinido" else cls_fluxo["produto"]
+    for p in passos:
+        p.pop("_texto", None)
+    return {
+        "id": jid, "pagina_inicial": url_inicio, "cta": cta["texto_cta"],
+        "card": re.sub(r"\s+", " ", cta["texto_card"])[:300],
+        "produto": produto, "movimento": cls_fluxo["movimento"],
+        "num_passos": len(passos), "fim": motivo_fim, "passos": passos,
+    }
+
+
+def salvar(jornadas):
+    os.makedirs(SAIDA, exist_ok=True)
+    with open(f"{SAIDA}/jornadas.json", "w", encoding="utf-8") as f:
+        json.dump(jornadas, f, ensure_ascii=False, indent=2)
+
+    with open(f"{SAIDA}/jornadas.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(["id", "pagina_inicial", "cta", "produto", "movimento", "num_passos",
+                    "fim", "card", "caminho_urls"])
+        for j in jornadas:
+            caminho = " > ".join(urlparse(p["url"]).path or "/" for p in j["passos"])
+            w.writerow([j["id"], j["pagina_inicial"], j["cta"], j["produto"], j["movimento"],
+                        j["num_passos"], j["fim"], j["card"], caminho])
+
+    # fluxograma: produto -> passos (URLs compartilhadas viram o mesmo nó)
+    nos, linhas = {}, ["flowchart LR"]
+    def no(rotulo):
+        if rotulo not in nos:
+            nos[rotulo] = f"n{len(nos)}"
+            seguro = rotulo.replace('"', "'")[:60]
+            linhas.append(f'  {nos[rotulo]}["{seguro}"]')
+        return nos[rotulo]
+    arestas = set()
+    for j in jornadas:
+        anterior = no(f"{j['produto']} | {j['movimento']}")
+        for p in j["passos"]:
+            atual = no(urlparse(p["url"]).path or "/")
+            if (anterior, atual) not in arestas and anterior != atual:
+                arestas.add((anterior, atual))
+                linhas.append(f"  {anterior} --> {atual}")
+            anterior = atual
+    with open(f"{SAIDA}/jornadas.mmd", "w", encoding="utf-8") as f:
+        f.write("\n".join(linhas) + "\n")
+
+
+async def main(urls):
+    jornadas, jid = [], 0
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=HEADLESS, args=["--no-sandbox"])
+        for url in urls:
+            ctx = await browser.new_context(locale="pt-BR")
+            page = await ctx.new_page()
+            print(f"[+] Lendo cards em {url}")
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(PAUSA_SEG * 1000)
+            await fechar_banner_cookies(page)
+            # rola a página para carregar cards preguiçosos (lazy load)
+            for _ in range(8):
+                await page.mouse.wheel(0, 1500)
+                await page.wait_for_timeout(400)
+            ctas = (await listar_ctas(page))[:MAX_CTAS]
+            await ctx.close()
+            print(f"    {len(ctas)} CTAs de contratação encontrados")
+            for cta in ctas:
+                jid += 1
+                t0 = time.time()
+                j = await seguir_jornada(browser, url, cta, jid)
+                jornadas.append(j)
+                print(f"    #{jid:03d} [{j['produto']} | {j['movimento']}] "
+                      f"{j['num_passos']} passos – {j['fim']} ({time.time()-t0:.0f}s)")
+                salvar(jornadas)  # salva a cada jornada, para não perder nada se cair
+        await browser.close()
+    print(f"[ok] {len(jornadas)} jornadas salvas em ./{SAIDA}/")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+    asyncio.run(main(sys.argv[1:]))
