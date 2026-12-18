@@ -25,7 +25,7 @@ import os
 import re
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import async_playwright
 
@@ -34,6 +34,8 @@ SAIDA = os.environ.get("SAIDA", "saida")
 MAX_PASSOS = int(os.environ.get("MAX_PASSOS", "8"))
 PAUSA_SEG = float(os.environ.get("PAUSA_SEG", "2"))      # pausa entre ações (seja educado com o site)
 MAX_CTAS = int(os.environ.get("MAX_CTAS", "200"))
+SECAO = os.environ.get("SECAO", "1") != "0"                 # 1 = mapear a seção inteira a partir do link
+MAX_PAGINAS = int(os.environ.get("MAX_PAGINAS", "40"))     # limite de subpáginas por seção
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
 # endereço público de teste, para jornadas que pedem CEP (ex.: consultar disponibilidade de fibra)
 CEP_TESTE = os.environ.get("CEP_TESTE", "01310-100")      # Av. Paulista, São Paulo
@@ -239,6 +241,7 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
         await page.goto(url_inicio, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(PAUSA_SEG * 1000)
         await fechar_banner_cookies(page)
+        await rolar(page)
         el = page.locator(SELETOR).nth(cta["indice_dom"])
 
         # o clique pode abrir nova aba
@@ -285,7 +288,8 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
     texto_total = " ".join([cta["texto_cta"], cta["texto_card"], cta["href"]] +
                            [p["url"] + " " + p["titulo"] + " " + p["h1"] + " " + p["_texto"] for p in passos])
     # o card pesa mais na classificação de produto; o fluxo pesa no movimento
-    cls_card = classificar(cta["texto_card"] + " " + cta["texto_cta"])
+    cls_card = classificar(cta["texto_card"] + " " + cta["texto_cta"] + " " +
+                           urlparse(url_inicio).path.replace("-", " ").replace("/", " "))
     cls_fluxo = classificar(texto_total)
     produto = cls_card["produto"] if cls_card["produto"] != "indefinido" else cls_fluxo["produto"]
     for p in passos:
@@ -333,57 +337,196 @@ def salvar(jornadas):
         f.write("\n".join(linhas) + "\n")
 
 
+JS_LINKS_MENU = r"""
+(alvo) => {
+  const norm = h => { try { const u = new URL(h, location.href);
+      return (u.host.replace(/^www\./, '') + u.pathname.replace(/\/+$/, '')).toLowerCase(); } catch (e) { return ''; } };
+  const alvoN = norm(alvo);
+  const zonas = document.querySelectorAll(
+    'header, nav, [role=navigation], [role=menu], [role=menubar], [class*=menu i], [class*=nav i]');
+  const links = new Set();
+  zonas.forEach(z => z.querySelectorAll('a[href]').forEach(a => links.add(a)));
+  const res = new Map();
+  const add = a => { const h = (a.href || '').split('#')[0];
+    if (h.startsWith('http')) res.set(h, (a.innerText || a.getAttribute('aria-label') || a.title || '').trim()); };
+  // 1. links do menu que ficam "abaixo" do link enviado (mesmo caminho)
+  links.forEach(a => { const n = norm(a.href); if (n.startsWith(alvoN + '/')) add(a); });
+  // 2. o item do menu que aponta para o link e os links do submenu dele (mesmo <li>)
+  links.forEach(a => {
+    if (norm(a.href) !== alvoN) return;
+    const li = a.closest('li');
+    if (!li) return;
+    const filhos = li.querySelectorAll('a[href]');
+    if (filhos.length >= 2 && filhos.length <= 80) filhos.forEach(add);
+  });
+  return [...res].map(([href, texto]) => ({ href, texto }));
+}
+"""
+
+
+def _normalizar(u, base_url, host):
+    try:
+        p = urlparse(urljoin(base_url, u))
+    except Exception:
+        return None
+    if p.scheme not in ("http", "https") or p.netloc.lower().removeprefix("www.") != host:
+        return None
+    caminho = re.sub(r"/+$", "", p.path) or "/"
+    if re.search(r"\.(pdf|jpe?g|png|gif|svg|webp|zip|docx?|xlsx?|mp4)$", caminho, re.I):
+        return None
+    return f"{p.scheme}://{p.netloc}{caminho}"
+
+
+async def abrir(page, url):
+    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(PAUSA_SEG * 1000)
+    await fechar_banner_cookies(page)
+
+
+async def rolar(page):
+    # rola a página para carregar cards preguiçosos (lazy load)
+    for _ in range(8):
+        await page.mouse.wheel(0, 1500)
+        await page.wait_for_timeout(400)
+
+
+async def descobrir_paginas(browser, url_secao):
+    """Subpáginas de uma seção: primeiro pelo menu do site, depois pelos links dentro do mesmo caminho."""
+    b = urlparse(url_secao)
+    host = b.netloc.lower().removeprefix("www.")
+    inicio = _normalizar(url_secao, url_secao, host) or url_secao
+    prefixo = urlparse(inicio).path
+    dentro = lambda u: prefixo == "/" or urlparse(u).path == prefixo or urlparse(u).path.startswith(prefixo + "/")
+    paginas, origem = [inicio], {inicio: "link enviado"}
+
+    ctx = await browser.new_context(locale="pt-BR", user_agent=UA, viewport={"width": 1366, "height": 900})
+    page = await ctx.new_page()
+    try:
+        await abrir(page, inicio)
+        # 1) pelo menu
+        try:
+            itens = await page.evaluate(JS_LINKS_MENU, inicio)
+        except Exception:
+            itens = []
+        for it in itens:
+            n = _normalizar(it["href"], inicio, host)
+            if n and n not in origem:
+                origem[n] = f"menu: {it['texto'][:40]}"
+                paginas.append(n)
+        print(f"    Menu: {len(paginas) - 1} subpáginas encontradas")
+
+        # 2) plano B: links da página (e das subpáginas) que ficam dentro do mesmo caminho
+        if len(paginas) < 3:
+            fila, visitadas = [inicio], set()
+            while fila and len(visitadas) < MAX_PAGINAS:
+                url = fila.pop(0)
+                if url in visitadas:
+                    continue
+                visitadas.add(url)
+                if url != inicio:
+                    try:
+                        await abrir(page, url)
+                    except Exception:
+                        continue
+                try:
+                    hrefs = await page.locator("a[href]").evaluate_all("els => els.map(e => e.href)")
+                except Exception:
+                    hrefs = []
+                for h in hrefs:
+                    n = _normalizar(h, url, host)
+                    if n and n not in origem and dentro(n):
+                        origem[n] = "link na página"
+                        paginas.append(n)
+                        fila.append(n)
+            print(f"    Links dentro de {prefixo}: {len(paginas) - 1} subpáginas no total")
+    finally:
+        await ctx.close()
+
+    if len(paginas) > MAX_PAGINAS:
+        print(f"    Limitando a {MAX_PAGINAS} páginas (ajuste MAX_PAGINAS se quiser mais)")
+    return [(u, origem[u]) for u in paginas[:MAX_PAGINAS]]
+
+
+async def mapear_pagina(browser, url, jornadas, vistos, jid, primeira):
+    ctx = await browser.new_context(locale="pt-BR", user_agent=UA, viewport={"width": 1366, "height": 900})
+    page = await ctx.new_page()
+    ctas = []
+    try:
+        await abrir(page, url)
+        print(f"    Título: {await page.title()!r}")
+        os.makedirs(f"{SAIDA}/prints", exist_ok=True)
+        if primeira:
+            try:
+                await page.screenshot(path=f"{SAIDA}/pagina_inicial.png")
+            except Exception:
+                pass
+        await rolar(page)
+        ctas = (await listar_ctas(page))[:MAX_CTAS]
+        if not ctas:
+            try:
+                textos = await page.locator(SELETOR).evaluate_all(
+                    "els => [...new Set(els.map(e => (e.innerText||e.value||'').trim()).filter(t => t && t.length < 40))]")
+                print("    Nenhum botão reconhecido. Textos de botões/links: " + " | ".join(textos[:60]))
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"    erro ao abrir: {type(e).__name__}: {str(e)[:100]}")
+    finally:
+        await ctx.close()
+
+    novos = []
+    for cta in ctas:
+        # a mesma oferta costuma aparecer em várias páginas da seção: mapeia uma vez só
+        chave = (cta["texto_cta"].lower(), re.sub(r"\s+", " ", cta["texto_card"])[:150].lower())
+        if chave in vistos:
+            jornadas[vistos[chave]]["tambem_em"].append(url)
+            continue
+        novos.append((cta, chave))
+    print(f"    {len(ctas)} botões de jornada ({len(novos)} novos, {len(ctas) - len(novos)} repetidos de outras páginas)")
+
+    for cta, chave in novos:
+        jid += 1
+        t0 = time.time()
+        j = await seguir_jornada(browser, url, cta, jid)
+        j["tambem_em"] = []
+        vistos[chave] = len(jornadas)
+        jornadas.append(j)
+        print(f"    #{jid:03d} [{j['produto']} | {j['movimento']}] "
+              f"{j['num_passos']} passos – {j['fim']} ({time.time()-t0:.0f}s)")
+        salvar(jornadas)  # salva a cada jornada, para não perder nada se cair
+    return jid, len(ctas), len(novos)
+
+
 async def main(urls):
-    jornadas, jid = [], 0
+    jornadas, vistos, jid, paginas_info = [], {}, 0, []
+    os.makedirs(SAIDA, exist_ok=True)
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=HEADLESS, args=["--no-sandbox"])
         for url in urls:
-            ctx = await browser.new_context(locale="pt-BR", user_agent=UA, viewport={"width": 1366, "height": 900})
-            page = await ctx.new_page()
-            print(f"[+] Lendo cards em {url}")
-            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=15000)
-            except Exception:
-                pass
-            await page.wait_for_timeout(PAUSA_SEG * 1000)
-            await fechar_banner_cookies(page)
-            print(f"    Título da página: {await page.title()!r}")
-            os.makedirs(SAIDA, exist_ok=True)
-            try:
-                await page.screenshot(path=f"{SAIDA}/pagina_inicial.png", full_page=False)
-                print("    Print da página inicial salvo em pagina_inicial.png")
-            except Exception:
-                pass
-            # rola a página para carregar cards preguiçosos (lazy load)
-            for _ in range(8):
-                await page.mouse.wheel(0, 1500)
-                await page.wait_for_timeout(400)
-            ctas = (await listar_ctas(page))[:MAX_CTAS]
-            await ctx.close()
-            print(f"    {len(ctas)} CTAs de contratação encontrados")
-            if not ctas:
-                # ajuda a descobrir qual palavra o site usa nos botões
-                ctx2 = await browser.new_context(locale="pt-BR", user_agent=UA)
-                p2 = await ctx2.new_page()
-                await p2.goto(url, wait_until="domcontentloaded", timeout=45000)
-                await p2.wait_for_timeout(PAUSA_SEG * 1000)
-                textos = await p2.locator(SELETOR).evaluate_all(
-                    "els => [...new Set(els.map(e => (e.innerText||e.value||'').trim()).filter(t => t && t.length < 40))]")
-                await ctx2.close()
-                print("    Nenhum botão reconhecido. Textos de botões/links na página:")
-                print("    " + " | ".join(textos[:80]))
-                print("    Dica: adicione a palavra em CTA_EXTRA (variável de ambiente) ou me avise.")
-            for cta in ctas:
-                jid += 1
-                t0 = time.time()
-                j = await seguir_jornada(browser, url, cta, jid)
-                jornadas.append(j)
-                print(f"    #{jid:03d} [{j['produto']} | {j['movimento']}] "
-                      f"{j['num_passos']} passos – {j['fim']} ({time.time()-t0:.0f}s)")
-                salvar(jornadas)  # salva a cada jornada, para não perder nada se cair
+            if SECAO:
+                print(f"[+] Descobrindo subpáginas da seção {url}")
+                paginas = await descobrir_paginas(browser, url)
+            else:
+                paginas = [(url, "link enviado")]
+            print(f"    {len(paginas)} páginas para mapear:")
+            for u, o in paginas:
+                print(f"      - {urlparse(u).path}  ({o})")
+            for i, (u, origem) in enumerate(paginas, 1):
+                print(f"[+] Página {i}/{len(paginas)}: {u}")
+                jid, n_ctas, n_novos = await mapear_pagina(browser, u, jornadas, vistos, jid,
+                                                           primeira=(not paginas_info))
+                paginas_info.append({"secao": url, "url": u, "origem": origem,
+                                     "botoes": n_ctas, "jornadas_novas": n_novos})
+                with open(f"{SAIDA}/paginas.json", "w", encoding="utf-8") as f:
+                    json.dump(paginas_info, f, ensure_ascii=False, indent=2)
+                salvar(jornadas)
         await browser.close()
-    print(f"[ok] {len(jornadas)} jornadas salvas em ./{SAIDA}/")
+    salvar(jornadas)
+    print(f"[ok] {len(paginas_info)} páginas, {len(jornadas)} jornadas salvas em {SAIDA}/")
 
 
 if __name__ == "__main__":

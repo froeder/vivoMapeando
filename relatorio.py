@@ -143,6 +143,12 @@ def gerar(base, rid, embutir=False):
     except OSError:
         pass
 
+    try:
+        with open(os.path.join(pasta, "paginas.json"), encoding="utf-8") as f:
+            paginas = json.load(f)
+    except (OSError, ValueError):
+        paginas = []
+
     prod, mov, motivos, matriz = Counter(), Counter(), Counter(), Counter()
     for j in jornadas:
         ps, ms = _partes(j["produto"], CORES_PRODUTO), _partes(j["movimento"], CORES_MOV)
@@ -156,14 +162,14 @@ def gerar(base, rid, embutir=False):
     total = len(jornadas)
     combos = sum(1 for j in jornadas if j["produto"].startswith("combo"))
     media = (sum(j["num_passos"] for j in jornadas) / total) if total else 0
-    paginas = len({urlparse(p["url"]).path for j in jornadas for p in j["passos"]})
+    n_paginas = len(paginas) or len({j["pagina_inicial"] for j in jornadas})
 
     kpis = f"""<div class="kpis">
 <div class="kpi"><div class="v">{total}</div><div class="l">jornadas mapeadas</div></div>
 <div class="kpi"><div class="v">{len(prod)}</div><div class="l">tipos de produto</div></div>
 <div class="kpi"><div class="v">{combos}</div><div class="l">combos</div></div>
 <div class="kpi"><div class="v">{media:.1f}</div><div class="l">passos em média</div></div>
-<div class="kpi"><div class="v">{paginas}</div><div class="l">páginas diferentes</div></div>
+<div class="kpi"><div class="v">{n_paginas}</div><div class="l">páginas da seção</div></div>
 </div>"""
 
     # matriz produto x movimento
@@ -180,6 +186,21 @@ def gerar(base, rid, embutir=False):
             tab += f'<td style="background:{cor};color:{txt}">{n or "·"}</td>'
         tab += "</tr>"
     tab += "</table>"
+
+    # páginas da seção: quantas jornadas cada uma tem
+    por_pagina = Counter(j["pagina_inicial"] for j in jornadas)
+    repetidas = Counter(u for j in jornadas for u in j.get("tambem_em", []))
+    lista_pag = ""
+    for pg in paginas or [{"url": u, "origem": "", "botoes": n} for u, n in por_pagina.items()]:
+        u = pg["url"]
+        n = por_pagina.get(u, 0)
+        extra = f' <span class="vazio">+{repetidas[u]} repetidas</span>' if repetidas.get(u) else ""
+        lista_pag += (f'<div class="bar" style="grid-template-columns:1fr 34px"><span style="word-break:break-all">'
+                      f'<a href="{html.escape(u)}" target="_blank" style="color:inherit">{html.escape(urlparse(u).path or "/")}</a>'
+                      f'<br><span class="vazio" style="font-size:.85em">{html.escape(pg.get("origem", ""))}{extra}</span></span>'
+                      f'<span class="n">{n}</span></div>')
+    bloco_paginas = (f'<div class="box"><h2>Páginas da seção <span class="vazio" style="font-weight:400">'
+                     f'(jornadas novas em cada uma)</span></h2>{lista_pag}</div>') if lista_pag else ""
 
     # filtros por produto
     filtros = '<div class="filtros"><button class="on" data-f="*">Todas</button>' + "".join(
@@ -204,7 +225,8 @@ def gerar(base, rid, embutir=False):
         blocos += f"""<div class="jornada" data-p="{html.escape(' '.join(ps))}" style="--cor:{_cor(ps[0], CORES_PRODUTO)}">
 <div class="cab"><h3>#{j['id']} · {html.escape(j['cta'])}</h3><span class="preco">{html.escape(preco)}</span></div>
 <div style="margin-top:8px">{tags}</div>
-<div class="cardtxt">{html.escape(j.get('card', '')[:200])}</div>
+<div class="cardtxt">{html.escape(j.get('card', '')[:200])}<br>
+<span style="font-size:.9em">Página: {html.escape(urlparse(j.get('pagina_inicial', '')).path)}{' · também em ' + str(len(j.get('tambem_em', []))) + ' outra(s)' if j.get('tambem_em') else ''}</span></div>
 <div class="passos">{tira or '<span class="vazio">Nenhum passo registrado.</span>'}</div>
 <div class="fim">Parou em: <span>{html.escape(_motivo(j.get('fim')))}</span> · {html.escape(j.get('fim', ''))}</div>
 </div>"""
@@ -225,6 +247,7 @@ def gerar(base, rid, embutir=False):
 <div class="box"><h2>Produto × movimento</h2>{tab if matriz else '<p class="vazio">Sem dados.</p>'}</div>
 <div class="box"><h2>Onde as jornadas param</h2>{_barras(motivos, {})}</div>
 </div>
+{bloco_paginas}
 <h2 style="margin:22px 0 4px">Jornadas passo a passo</h2>
 {filtros}
 <div id="lista">{blocos or '<p class="vazio">Nenhuma jornada.</p>'}</div>

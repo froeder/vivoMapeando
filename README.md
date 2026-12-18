@@ -1,7 +1,9 @@
 # Mapeador de jornadas
 
 Painel web que mapeia automaticamente as jornadas de contratação de um site.
-Para cada card de "Contratar", o mapeador clica, segue o fluxo e classifica:
+Você informa o link de uma seção do menu (ex.: Casa, Planos de celular); o mapeador
+descobre as subpáginas pelo menu do site (ou, se não der, pelos links dentro do mesmo
+caminho) e, em cada card com botão de contratar/consultar, clica, segue o fluxo e classifica:
 
 - **Produto:** pré, controle, pós, fibra, TV, fixo ou combo (ex.: fibra + pós)
 - **Movimento:** alta, portabilidade, migração ou troca de aparelho
@@ -39,6 +41,8 @@ Variáveis de ambiente (configuráveis no Coolify):
 - `MAX_PASSOS` (padrão 8): quantos passos seguir por jornada
 - `PAUSA_SEG` (padrão 2): pausa entre cliques
 - `MAX_CTAS` (padrão 200): limite de cards por página
+- `MAX_PAGINAS` (padrão 40): limite de subpáginas por seção (também ajustável no painel)
+- `CEP_TESTE` / `NUMERO_TESTE`: endereço público usado quando a jornada pede CEP
 
 As palavras-chave da classificação ficam em `PRODUTOS` e `MOVIMENTOS`,
 no topo de `mapear_jornadas.py`. Ajuste se o site usar outros termos.

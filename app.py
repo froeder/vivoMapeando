@@ -125,8 +125,12 @@ class Handler(BaseHTTPRequestHandler):
         aviso = f'<p class="err">{html.escape(erro)}</p>' if erro else ""
         corpo = f"""<h1>🗺️ Mapeador de jornadas</h1>{aviso}
 <form method="post" action="/mapear">
-<p>Cole as páginas que têm os cards de <b>Contratar</b> (uma por linha):</p>
-<textarea name="urls" rows="4" placeholder="https://www.site.com.br/planos"></textarea>
+<p>Cole o link da <b>seção do menu</b> (ex.: Casa, Planos de celular), um por linha:</p>
+<textarea name="urls" rows="4" placeholder="https://vivo.com.br/para-voce/produtos-e-servicos/para-casa"></textarea>
+<p><label><input type="checkbox" name="secao" checked style="transform:scale(1.3);margin-right:8px">
+Mapear a seção inteira (todas as subpáginas do menu)</label></p>
+<p><label>Máximo de páginas por seção:
+<input type="number" name="max_paginas" value="40" min="1" max="200" style="width:80px;font-size:16px;padding:6px"></label></p>
 <p><button type="submit">Mapear</button></p></form>
 <h2>Execuções</h2>{itens or '<p class="small">Nenhuma ainda.</p>'}"""
         self.enviar(pagina("Mapeador de jornadas", corpo))
@@ -233,7 +237,12 @@ class Handler(BaseHTTPRequestHandler):
         with open(os.path.join(pasta, "urls.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(urls))
         log = open(os.path.join(pasta, "log.txt"), "w", encoding="utf-8")
-        env = dict(os.environ, SAIDA=pasta, PYTHONUNBUFFERED="1")
+        try:
+            max_pag = str(max(1, min(200, int(dados.get("max_paginas", ["40"])[0]))))
+        except ValueError:
+            max_pag = "40"
+        env = dict(os.environ, SAIDA=pasta, PYTHONUNBUFFERED="1",
+                   SECAO="1" if dados.get("secao") else "0", MAX_PAGINAS=max_pag)
         PROCS[rid] = subprocess.Popen([sys.executable, SCRIPT, *urls], stdout=log,
                                       stderr=subprocess.STDOUT, env=env, cwd=pasta)
         self.redirecionar(f"/r/{rid}")
