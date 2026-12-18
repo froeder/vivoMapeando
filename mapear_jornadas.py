@@ -451,6 +451,7 @@ async def descobrir_paginas(browser, url_secao):
             if url in visitadas:
                 continue
             visitadas.add(url)
+            print(f"    Procurando links em {urlparse(url).path} ({len(visitadas)}/{MAX_PAGINAS})", flush=True)
             if url != inicio:
                 try:
                     await abrir(page, url)
