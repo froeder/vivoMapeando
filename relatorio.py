@@ -98,6 +98,8 @@ def _barras(contagem, mapa):
 
 def _motivo(fim):
     f = (fim or "").lower()
+    if "loja" in f:
+        return "Entrou na loja"
     if "formul" in f:
         return "Pediu dados pessoais"
     if "sem botão" in f:
@@ -167,6 +169,7 @@ def gerar(base, rid, embutir=False):
     kpis = f"""<div class="kpis">
 <div class="kpi"><div class="v">{total}</div><div class="l">jornadas mapeadas</div></div>
 <div class="kpi"><div class="v">{len(prod)}</div><div class="l">tipos de produto</div></div>
+<div class="kpi"><div class="v">{sum(1 for j in jornadas if j.get("entrou_loja"))}</div><div class="l">chegaram na loja</div></div>
 <div class="kpi"><div class="v">{combos}</div><div class="l">combos</div></div>
 <div class="kpi"><div class="v">{media:.1f}</div><div class="l">passos em média</div></div>
 <div class="kpi"><div class="v">{n_paginas}</div><div class="l">páginas da seção</div></div>
@@ -228,6 +231,7 @@ def gerar(base, rid, embutir=False):
 <div class="cardtxt">{html.escape(j.get('card', '')[:200])}<br>
 <span style="font-size:.9em">Página: {html.escape(urlparse(j.get('pagina_inicial', '')).path)}{' · também em ' + str(len(j.get('tambem_em', []))) + ' outra(s)' if j.get('tambem_em') else ''}</span></div>
 <div class="passos">{tira or '<span class="vazio">Nenhum passo registrado.</span>'}</div>
+{('<div class="fim">Destino na loja: <a href="' + html.escape(j["destino"]) + '" target="_blank" style="word-break:break-all">' + html.escape(j["destino"][:160]) + '</a></div>') if j.get("entrou_loja") else ''}
 <div class="fim">Parou em: <span>{html.escape(_motivo(j.get('fim')))}</span> · {html.escape(j.get('fim', ''))}</div>
 </div>"""
 

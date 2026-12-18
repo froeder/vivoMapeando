@@ -42,7 +42,8 @@ Variáveis de ambiente (configuráveis no Coolify):
 - `PAUSA_SEG` (padrão 2): pausa entre cliques
 - `MAX_CTAS` (padrão 200): limite de cards por página
 - `MAX_PAGINAS` (padrão 40): limite de subpáginas por seção (também ajustável no painel)
-- `CEP_TESTE` / `NUMERO_TESTE`: endereço público usado quando a jornada pede CEP
+- A jornada termina quando o clique sai do domínio do site (entrada na loja); o destino vai na coluna `destino`
+- `PREENCHER_CEP=1` (desligado por padrão): preenche CEP/número de teste (`CEP_TESTE`, `NUMERO_TESTE`)
 
 As palavras-chave da classificação ficam em `PRODUTOS` e `MOVIMENTOS`,
 no topo de `mapear_jornadas.py`. Ajuste se o site usar outros termos.

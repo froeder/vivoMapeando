@@ -34,6 +34,7 @@ SAIDA = os.environ.get("SAIDA", "saida")
 MAX_PASSOS = int(os.environ.get("MAX_PASSOS", "8"))
 PAUSA_SEG = float(os.environ.get("PAUSA_SEG", "2"))      # pausa entre ações (seja educado com o site)
 MAX_CTAS = int(os.environ.get("MAX_CTAS", "200"))
+PREENCHER_CEP = os.environ.get("PREENCHER_CEP", "0") == "1"   # desligado: a jornada termina ao entrar na loja
 SECAO = os.environ.get("SECAO", "1") != "0"                 # 1 = mapear a seção inteira a partir do link
 MAX_PAGINAS = int(os.environ.get("MAX_PAGINAS", "40"))     # limite de subpáginas por seção
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
@@ -236,7 +237,7 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
     ctx = await browser.new_context(locale="pt-BR", viewport={"width": 1366, "height": 900},
                                     user_agent=UA)
     page = await ctx.new_page()
-    passos, motivo_fim = [], ""
+    passos, motivo_fim, destino = [], "", ""
     try:
         await page.goto(url_inicio, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(PAUSA_SEG * 1000)
@@ -254,10 +255,18 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
         await page.wait_for_load_state("domcontentloaded")
         await page.wait_for_timeout(PAUSA_SEG * 1000)
 
+        host_inicio = urlparse(url_inicio).netloc.lower().removeprefix("www.")
         for n in range(1, MAX_PASSOS + 1):
-            await preencher_endereco(page)
+            if PREENCHER_CEP:
+                await preencher_endereco(page)
             passo = await registrar_passo(page, jid, n)
             passos.append(passo)
+            host_atual = urlparse(page.url).netloc.lower().removeprefix("www.")
+            if host_atual and host_atual != host_inicio:
+                # saiu do site institucional: daqui pra frente é a loja, a jornada está definida
+                destino = page.url
+                motivo_fim = f"entrou na loja ({host_atual})"
+                break
             obrigatorios = [c for c in passo["campos"] if c.endswith("*")
                             and not re.search(r"cep|n[uú]mero|complemento", c, re.I)]
             if obrigatorios:
@@ -291,6 +300,9 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
     cls_card = classificar(cta["texto_card"] + " " + cta["texto_cta"] + " " +
                            urlparse(url_inicio).path.replace("-", " ").replace("/", " "))
     cls_fluxo = classificar(texto_total)
+    urls_fluxo = " ".join([cta["href"]] + [p["url"] for p in passos]).lower()
+    if re.search(r"[?&/=_.-]alta\b|novalinha|nova-linha|linha-nova", urls_fluxo) and "alta" not in cls_fluxo["movimento"].split(" / "):
+        cls_fluxo["movimento"] = " / ".join([m for m in cls_fluxo["movimento"].split(" / ") if m != "alta (presumida)"] + ["alta"])
     produto = cls_card["produto"] if cls_card["produto"] != "indefinido" else cls_fluxo["produto"]
     for p in passos:
         p.pop("_texto", None)
@@ -299,6 +311,8 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
         "card": re.sub(r"\s+", " ", cta["texto_card"])[:300],
         "produto": produto, "movimento": cls_fluxo["movimento"],
         "num_passos": len(passos), "fim": motivo_fim, "passos": passos,
+        "destino": destino or (passos[-1]["url"] if passos else ""),
+        "entrou_loja": bool(destino),
     }
 
 
@@ -310,11 +324,11 @@ def salvar(jornadas):
     with open(f"{SAIDA}/jornadas.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["id", "pagina_inicial", "cta", "produto", "movimento", "num_passos",
-                    "fim", "card", "caminho_urls"])
+                    "fim", "destino", "card", "caminho_urls"])
         for j in jornadas:
             caminho = " > ".join(urlparse(p["url"]).path or "/" for p in j["passos"])
             w.writerow([j["id"], j["pagina_inicial"], j["cta"], j["produto"], j["movimento"],
-                        j["num_passos"], j["fim"], j["card"], caminho])
+                        j["num_passos"], j["fim"], j.get("destino", ""), j["card"], caminho])
 
     # fluxograma: produto -> passos (URLs compartilhadas viram o mesmo nó)
     nos, linhas = {}, ["flowchart LR"]
