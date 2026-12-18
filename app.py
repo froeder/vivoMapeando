@@ -10,6 +10,8 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote
 
+import relatorio
+
 BASE = os.environ.get("BASE_SAIDA", "/app/saida")
 PORTA = int(os.environ.get("PORTA", "8000"))
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mapear_jornadas.py")
@@ -93,6 +95,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.execucao(caminho[3:].strip("/"))
         if caminho.startswith("/f/"):
             return self.arquivo(caminho[3:])
+        if caminho.startswith("/relatorio/"):
+            rid = caminho[len("/relatorio/"):].strip("/")
+            if rid not in execucoes():
+                return self.enviar(pagina("404", "<p>Execução não encontrada.</p>"), codigo=404)
+            if "baixar=1" in self.path:
+                return self.enviar(relatorio.gerar(BASE, rid, embutir=True), extra={
+                    "Content-Disposition": f'attachment; filename="relatorio-jornadas-{rid}.html"'})
+            return self.enviar(relatorio.gerar(BASE, rid))
         if caminho.startswith("/zip/"):
             return self.zipar(caminho[5:].strip("/"))
         self.enviar(pagina("404", "<p>Não encontrado.</p>"), codigo=404)
@@ -109,7 +119,9 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             itens += (f'<div class="card"><a href="/r/{rid}"><b>{rid}</b></a> '
-                      f'<span class="{cls}">● {st}</span><br><span class="small">{urls}</span></div>')
+                      f'<span class="{cls}">● {st}</span>'
+                      + (f' · <a href="/relatorio/{rid}">📊 relatório</a>' if st == "concluído" else "")
+                      + f'<br><span class="small">{urls}</span></div>')
         aviso = f'<p class="err">{html.escape(erro)}</p>' if erro else ""
         corpo = f"""<h1>🗺️ Mapeador de jornadas</h1>{aviso}
 <form method="post" action="/mapear">
@@ -162,7 +174,8 @@ class Handler(BaseHTTPRequestHandler):
 
         botoes = ""
         if linhas:
-            botoes = (f'<a class="btn" href="/f/{rid}/jornadas.csv">Baixar CSV</a>'
+            botoes = (f'<a class="btn" href="/relatorio/{rid}">📊 Ver relatório</a>'
+                      f'<a class="btn" href="/f/{rid}/jornadas.csv">Baixar CSV</a>'
                       f'<a class="btn" href="/zip/{rid}">Baixar tudo (.zip)</a>')
         cls = {"rodando": "run", "concluído": "ok"}.get(st, "err")
         corpo = f"""<p><a href="/">← voltar</a></p><h1>Execução {rid}</h1>

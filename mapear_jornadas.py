@@ -54,7 +54,7 @@ IGNORAR_RE = re.compile(r"mais informa|detalhes|regulamento|baixar|condi[cç][o�
 PARAR_RE = re.compile(r"\b(finalizar|pagar|concluir|confirmar pedido|confirmar compra|enviar pedido|assinar contrato)\b", re.I)
 
 PRODUTOS = {
-    "fibra":    r"\bfibra\b|banda larga|internet (residencial|em casa|fixa)|\d+\s?(mega|mb|giga|gb)\b(?!.*(5g|4g|celular))",
+    "fibra":    r"\bfibra\b|banda larga|internet (residencial|em casa|fixa)|\b\d{2,4}\s?mega\b",  # GB/giga = franquia de celular
     "pos":      r"p[oó]s[\s-]?pago|\bp[oó]s\b",
     "controle": r"\bcontrole\b",
     "pre":      r"pr[eé][\s-]?pago|\bpr[eé]\b|recarga",
