@@ -360,20 +360,21 @@ JS_LINKS_MENU = r"""
     'header, nav, [role=navigation], [role=menu], [role=menubar], [class*=menu i], [class*=nav i]');
   const links = new Set();
   zonas.forEach(z => z.querySelectorAll('a[href]').forEach(a => links.add(a)));
-  const res = new Map();
-  const add = a => { const h = (a.href || '').split('#')[0];
-    if (h.startsWith('http')) res.set(h, (a.innerText || a.getAttribute('aria-label') || a.title || '').trim()); };
+  const item = a => ({ href: (a.href || '').split('#')[0],
+                       texto: (a.innerText || a.getAttribute('aria-label') || a.title || '').trim() });
   // 1. links do menu que ficam "abaixo" do link enviado (mesmo caminho)
-  links.forEach(a => { const n = norm(a.href); if (n.startsWith(alvoN + '/')) add(a); });
-  // 2. o item do menu que aponta para o link e os links do submenu dele (mesmo <li>)
+  const abaixo = [...links].filter(a => norm(a.href).startsWith(alvoN + '/')).map(item);
+  // 2. o menor bloco do menu em volta do item: só os vizinhos imediatos, nunca o menu inteiro
+  const grupo = [];
   links.forEach(a => {
     if (norm(a.href) !== alvoN) return;
-    const li = a.closest('li');
-    if (!li) return;
-    const filhos = li.querySelectorAll('a[href]');
-    if (filhos.length >= 2 && filhos.length <= 80) filhos.forEach(add);
+    let n = a.parentElement;
+    for (let i = 0; i < 5 && n; i++, n = n.parentElement) {
+      const qtd = n.querySelectorAll('a[href]').length;
+      if (qtd >= 2) { if (qtd <= 25) n.querySelectorAll('a[href]').forEach(x => grupo.push(item(x))); break; }
+    }
   });
-  return [...res].map(([href, texto]) => ({ href, texto }));
+  return { abaixo, grupo };
 }
 """
 
@@ -388,6 +389,8 @@ def _normalizar(u, base_url, host):
     caminho = re.sub(r"/+$", "", p.path) or "/"
     if re.search(r"\.(pdf|jpe?g|png|gif|svg|webp|zip|docx?|xlsx?|mp4)$", caminho, re.I):
         return None
+    if re.search(r"regulamento|termos|politica|privacidade|/ajuda", caminho, re.I):
+        return None  # páginas só informativas, sem jornada
     return f"{p.scheme}://{p.netloc}{caminho}"
 
 
@@ -409,7 +412,9 @@ async def rolar(page):
 
 
 async def descobrir_paginas(browser, url_secao):
-    """Subpáginas de uma seção: primeiro pelo menu do site, depois pelos links dentro do mesmo caminho."""
+    """Subpáginas de uma seção. Regra principal: só páginas dentro do caminho do link enviado
+    (ex.: .../para-casa/...), achadas no menu e nos links das páginas. O bloco do menu em volta
+    do item só é usado se essa regra não achar nada."""
     b = urlparse(url_secao)
     host = b.netloc.lower().removeprefix("www.")
     inicio = _normalizar(url_secao, url_secao, host) or url_secao
@@ -417,46 +422,55 @@ async def descobrir_paginas(browser, url_secao):
     dentro = lambda u: prefixo == "/" or urlparse(u).path == prefixo or urlparse(u).path.startswith(prefixo + "/")
     paginas, origem = [inicio], {inicio: "link enviado"}
 
+    def adicionar(href, base, rotulo, exigir_caminho=True):
+        n = _normalizar(href, base, host)
+        if n and n not in origem and (dentro(n) or not exigir_caminho):
+            origem[n] = rotulo
+            paginas.append(n)
+            return n
+        return None
+
     ctx = await browser.new_context(locale="pt-BR", user_agent=UA, viewport={"width": 1366, "height": 900})
     page = await ctx.new_page()
     try:
         await abrir(page, inicio)
-        # 1) pelo menu
         try:
-            itens = await page.evaluate(JS_LINKS_MENU, inicio)
+            menu = await page.evaluate(JS_LINKS_MENU, inicio)
         except Exception:
-            itens = []
-        for it in itens:
-            n = _normalizar(it["href"], inicio, host)
-            if n and n not in origem:
-                origem[n] = f"menu: {it['texto'][:40]}"
-                paginas.append(n)
-        print(f"    Menu: {len(paginas) - 1} subpáginas encontradas")
+            menu = {"abaixo": [], "grupo": []}
 
-        # 2) plano B: links da página (e das subpáginas) que ficam dentro do mesmo caminho
-        if len(paginas) < 3:
-            fila, visitadas = [inicio], set()
-            while fila and len(visitadas) < MAX_PAGINAS:
-                url = fila.pop(0)
-                if url in visitadas:
-                    continue
-                visitadas.add(url)
-                if url != inicio:
-                    try:
-                        await abrir(page, url)
-                    except Exception:
-                        continue
+        # 1) menu: itens dentro do caminho da seção
+        for it in menu["abaixo"]:
+            adicionar(it["href"], inicio, f"menu: {it['texto'][:40]}")
+        print(f"    Menu: {len(paginas) - 1} subpáginas dentro de {prefixo}")
+
+        # 2) links das páginas dentro do mesmo caminho (navega até MAX_PAGINAS páginas)
+        fila, visitadas = [inicio] + paginas[1:], set()
+        while fila and len(visitadas) < MAX_PAGINAS:
+            url = fila.pop(0)
+            if url in visitadas:
+                continue
+            visitadas.add(url)
+            if url != inicio:
                 try:
-                    hrefs = await page.locator("a[href]").evaluate_all("els => els.map(e => e.href)")
+                    await abrir(page, url)
                 except Exception:
-                    hrefs = []
-                for h in hrefs:
-                    n = _normalizar(h, url, host)
-                    if n and n not in origem and dentro(n):
-                        origem[n] = "link na página"
-                        paginas.append(n)
-                        fila.append(n)
-            print(f"    Links dentro de {prefixo}: {len(paginas) - 1} subpáginas no total")
+                    continue
+            try:
+                hrefs = await page.locator("a[href]").evaluate_all("els => els.map(e => e.href)")
+            except Exception:
+                hrefs = []
+            for h in hrefs:
+                n = adicionar(h, url, "link na página")
+                if n:
+                    fila.append(n)
+        print(f"    Total dentro de {prefixo}: {len(paginas) - 1} subpáginas")
+
+        # 3) plano B: se nada estiver dentro do caminho, usa só o bloco imediato do menu
+        if len(paginas) == 1 and menu["grupo"]:
+            for it in menu["grupo"]:
+                adicionar(it["href"], inicio, f"bloco do menu: {it['texto'][:40]}", exigir_caminho=False)
+            print(f"    Nenhuma subpágina no caminho; usando o bloco do menu: {len(paginas) - 1} páginas")
     finally:
         await ctx.close()
 
