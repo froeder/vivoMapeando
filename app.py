@@ -3,6 +3,9 @@ import csv
 import html
 import io
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -50,9 +53,43 @@ def status(rid):
     p = PROCS.get(rid)
     if p is not None and p.poll() is None:
         return "rodando"
+    if os.path.exists(os.path.join(BASE, rid, "cancelado")):
+        return "cancelado"
     if os.path.exists(os.path.join(BASE, rid, "jornadas.csv")):
         return "concluído"
     return "sem resultado"
+
+
+def rid_valido(rid):
+    return bool(re.fullmatch(r"\d{8}-\d{6}", rid or "")) and rid in execucoes()
+
+
+def cancelar(rid):
+    p = PROCS.get(rid)
+    if p is None or p.poll() is not None:
+        return False
+    try:
+        os.killpg(p.pid, signal.SIGTERM)   # encerra o script e o navegador que ele abriu
+    except ProcessLookupError:
+        pass
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+    with open(os.path.join(BASE, rid, "cancelado"), "w") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+    return True
+
+
+def excluir(rid):
+    cancelar(rid)
+    PROCS.pop(rid, None)
+    shutil.rmtree(os.path.join(BASE, rid), ignore_errors=True)
+
+
+def form_acao(acao, rid, texto, pergunta, estilo=""):
+    return (f'<form method="post" action="/{acao}/{rid}" style="display:inline" '
+            f'onsubmit="return confirm(\'{pergunta}\')"><button type="submit" style="{estilo}">{texto}</button></form>')
 
 
 def alguma_rodando():
@@ -111,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
         itens = ""
         for rid in execucoes()[:30]:
             st = status(rid)
-            cls = {"rodando": "run", "concluído": "ok"}.get(st, "err")
+            cls = {"rodando": "run", "concluído": "ok", "cancelado": "run"}.get(st, "err")
             urls = ""
             try:
                 with open(os.path.join(BASE, rid, "urls.txt"), encoding="utf-8") as f:
@@ -120,8 +157,13 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             itens += (f'<div class="card"><a href="/r/{rid}"><b>{rid}</b></a> '
                       f'<span class="{cls}">● {st}</span>'
-                      + (f' · <a href="/relatorio/{rid}">📊 relatório</a>' if st == "concluído" else "")
-                      + f'<br><span class="small">{urls}</span></div>')
+                      + (f' · <a href="/relatorio/{rid}">📊 relatório</a>' if st in ("concluído", "cancelado") else "")
+                      + f'<br><span class="small">{urls}</span><br>'
+                      + (form_acao("cancelar", rid, "Cancelar", "Cancelar este mapeamento?",
+                                   "background:#c62828;padding:6px 12px;font-size:14px") if st == "rodando" else
+                         form_acao("excluir", rid, "Excluir", "Excluir este mapeamento? Não dá para desfazer.",
+                                   "background:#888;padding:6px 12px;font-size:14px"))
+                      + '</div>')
         aviso = f'<p class="err">{html.escape(erro)}</p>' if erro else ""
         corpo = f"""<h1>🗺️ Mapeador de jornadas</h1>{aviso}
 <form method="post" action="/mapear">
@@ -181,7 +223,14 @@ Mapear a seção inteira (todas as subpáginas do menu)</label></p>
             botoes = (f'<a class="btn" href="/relatorio/{rid}">📊 Ver relatório</a>'
                       f'<a class="btn" href="/f/{rid}/jornadas.csv">Baixar CSV</a>'
                       f'<a class="btn" href="/zip/{rid}">Baixar tudo (.zip)</a>')
-        cls = {"rodando": "run", "concluído": "ok"}.get(st, "err")
+        cls = {"rodando": "run", "concluído": "ok", "cancelado": "run"}.get(st, "err")
+        vermelho = "background:#c62828"
+        if st == "rodando":
+            botoes += form_acao("cancelar", rid, "⏹ Cancelar mapeamento",
+                                "Cancelar este mapeamento? O que já foi mapeado fica salvo.", vermelho)
+        else:
+            botoes += form_acao("excluir", rid, "🗑 Excluir",
+                                "Excluir este mapeamento e todos os arquivos dele? Não dá para desfazer.", vermelho)
         corpo = f"""<p><a href="/">← voltar</a></p><h1>Execução {rid}</h1>
 <p class="{cls}">● {st}{' — esta página atualiza sozinha' if st == 'rodando' else ''}</p>
 <p>{len(linhas)} jornadas mapeadas</p>{botoes}
@@ -221,6 +270,16 @@ Mapear a seção inteira (todas as subpáginas do menu)</label></p>
 
     # ------------------------------------------------------------ POST
     def do_POST(self):
+        partes = self.path.strip("/").split("/")
+        if len(partes) == 2 and partes[0] in ("cancelar", "excluir"):
+            acao, rid = partes
+            if not rid_valido(rid):
+                return self.enviar(pagina("404", "<p>Execução não encontrada.</p>"), codigo=404)
+            if acao == "cancelar":
+                cancelar(rid)
+                return self.redirecionar(f"/r/{rid}")
+            excluir(rid)
+            return self.redirecionar("/")
         if self.path != "/mapear":
             return self.enviar(pagina("404", "<p>Não encontrado.</p>"), codigo=404)
         tam = int(self.headers.get("Content-Length", "0") or 0)
@@ -244,7 +303,8 @@ Mapear a seção inteira (todas as subpáginas do menu)</label></p>
         env = dict(os.environ, SAIDA=pasta, PYTHONUNBUFFERED="1",
                    SECAO="1" if dados.get("secao") else "0", MAX_PAGINAS=max_pag)
         PROCS[rid] = subprocess.Popen([sys.executable, SCRIPT, *urls], stdout=log,
-                                      stderr=subprocess.STDOUT, env=env, cwd=pasta)
+                                      stderr=subprocess.STDOUT, env=env, cwd=pasta,
+                                      start_new_session=True)
         self.redirecionar(f"/r/{rid}")
 
 
