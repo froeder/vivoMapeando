@@ -49,6 +49,8 @@ _CTA = (r"contratar|contrate|assinar|assine|quero|eu quero|comprar|compre|aprove
         r"|consultar|consulte|verificar|verifique|confira|conferir|ver disponibilidade|ver planos|ver ofertas|simular|simule")
 CTA_RE = re.compile(r"\b(" + "|".join([_CTA] + [re.escape(w) for w in CTA_EXTRA]) + r")\b", re.I)
 PROXIMO_RE = re.compile(r"\b(continuar|pr[oó]ximo|avan[cç]ar|seguir|prosseguir|ir para|confirmar plano|escolher este|consultar|verificar|buscar|pesquisar|ver planos|ver ofertas)\b", re.I)
+# botões de informação, que não começam uma jornada
+IGNORAR_RE = re.compile(r"mais informa|detalhes|regulamento|baixar|condi[cç][oõ]es|\bapps?\b|whats\s?app|saiba mais|termos|compartilhar|voltar|fechar", re.I)
 PARAR_RE = re.compile(r"\b(finalizar|pagar|concluir|confirmar pedido|confirmar compra|enviar pedido|assinar contrato)\b", re.I)
 
 PRODUTOS = {
@@ -92,6 +94,17 @@ JS_TEXTO_CARD = """
     n = n.parentElement;
   }
   return (el.closest('section,article,li,div')?.innerText || el.innerText || '').slice(0, 1500);
+}
+"""
+
+JS_PARECE_BOTAO = """
+(el) => {
+  if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') return true;
+  const cls = (el.className && el.className.toString ? el.className.toString() : '').toLowerCase();
+  if (/btn|button|cta|botao/.test(cls)) return true;
+  const st = getComputedStyle(el);
+  const fundo = st.backgroundColor;
+  return fundo && fundo !== 'rgba(0, 0, 0, 0)' && fundo !== 'transparent';  // link com cara de botão
 }
 """
 
@@ -156,12 +169,16 @@ async def listar_ctas(page):
             txt = (await el.inner_text()).strip()
         except Exception:
             continue
-        if not txt or len(txt) > 60 or not CTA_RE.search(txt):
+        if not txt or len(txt) > 60 or IGNORAR_RE.search(txt):
             continue
-        if re.search(r"whats\s?app", txt, re.I):
-            continue  # canal externo: não dá para seguir a jornada
-        href = await el.get_attribute("href") or ""
         card = await el.evaluate(JS_TEXTO_CARD)
+        # regra 1: o botão tem uma palavra de ação conhecida (consultar, contratar, assine...)
+        # regra 2: é um botão "de verdade" dentro de um card com preço, mesmo com outra palavra
+        por_palavra = bool(CTA_RE.search(txt))
+        por_card = (re.search(r"R\$\s?\d", card) is not None) and await el.evaluate(JS_PARECE_BOTAO)
+        if not (por_palavra or por_card):
+            continue
+        href = await el.get_attribute("href") or ""
         chave = (txt.lower(), href, card[:120])
         if chave in vistos:
             continue
