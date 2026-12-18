@@ -1,0 +1,11 @@
+services:
+  mapeador:
+    build: .
+    ports:
+      - "8095:8000"
+    volumes:
+      - saida:/app/saida
+    shm_size: "1gb"
+    restart: unless-stopped
+volumes:
+  saida:
