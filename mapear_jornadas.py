@@ -35,9 +35,20 @@ MAX_PASSOS = int(os.environ.get("MAX_PASSOS", "8"))
 PAUSA_SEG = float(os.environ.get("PAUSA_SEG", "2"))      # pausa entre ações (seja educado com o site)
 MAX_CTAS = int(os.environ.get("MAX_CTAS", "200"))
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
+# endereço público de teste, para jornadas que pedem CEP (ex.: consultar disponibilidade de fibra)
+CEP_TESTE = os.environ.get("CEP_TESTE", "01310-100")      # Av. Paulista, São Paulo
+NUMERO_TESTE = os.environ.get("NUMERO_TESTE", "1000")
+# palavras extras de botão, separadas por vírgula (ex.: "saiba mais,ver detalhes")
+CTA_EXTRA = [w.strip() for w in os.environ.get("CTA_EXTRA", "").split(",") if w.strip()]
 
-CTA_RE = re.compile(r"\b(contratar|contrate|assinar|assine|quero|eu quero|comprar|compre|aproveitar|aproveite|escolher|escolha|pedir|pe[cç]a j[aá])\b", re.I)
-PROXIMO_RE = re.compile(r"\b(continuar|pr[oó]ximo|avan[cç]ar|seguir|prosseguir|ir para|confirmar plano|escolher este)\b", re.I)
+# elementos clicáveis: links, botões e divs/spans que funcionam como botão
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+SELETOR = "a, button, [role=button], [role=link], input[type=button], input[type=submit], [onclick]"
+
+_CTA = (r"contratar|contrate|assinar|assine|quero|eu quero|comprar|compre|aproveitar|aproveite|escolher|escolha|pedir|pe[cç]a j[aá]"
+        r"|consultar|consulte|verificar|verifique|confira|conferir|ver disponibilidade|ver planos|ver ofertas|simular|simule")
+CTA_RE = re.compile(r"\b(" + "|".join([_CTA] + [re.escape(w) for w in CTA_EXTRA]) + r")\b", re.I)
+PROXIMO_RE = re.compile(r"\b(continuar|pr[oó]ximo|avan[cç]ar|seguir|prosseguir|ir para|confirmar plano|escolher este|consultar|verificar|buscar|pesquisar|ver planos|ver ofertas)\b", re.I)
 PARAR_RE = re.compile(r"\b(finalizar|pagar|concluir|confirmar pedido|confirmar compra|enviar pedido|assinar contrato)\b", re.I)
 
 PRODUTOS = {
@@ -107,9 +118,35 @@ async def fechar_banner_cookies(page):
             pass
 
 
+async def preencher_endereco(page):
+    """Preenche só campos de CEP e número com um endereço público de teste. Nunca dados pessoais."""
+    preencheu = False
+    campos = page.locator("input:visible")
+    for i in range(await campos.count()):
+        c = campos.nth(i)
+        try:
+            if (await c.input_value()).strip():
+                continue
+            rotulo = " ".join(filter(None, [
+                await c.get_attribute("name"), await c.get_attribute("id"),
+                await c.get_attribute("placeholder"), await c.get_attribute("aria-label"),
+                await c.evaluate("e => e.labels && e.labels[0] ? e.labels[0].innerText : ''")])).lower()
+            if re.search(r"\bcep\b|zip|postal", rotulo):
+                await c.fill(CEP_TESTE)
+                preencheu = True
+            elif re.search(r"\bn[uú]mero\b|\bnum\b|^n[º°o]?$|number", rotulo) and not re.search(r"celular|telefone|tel|cpf|cart", rotulo):
+                await c.fill(NUMERO_TESTE)
+                preencheu = True
+        except Exception:
+            pass
+    if preencheu:
+        await page.wait_for_timeout(1500)  # deixa o site buscar o endereço
+    return preencheu
+
+
 async def listar_ctas(page):
     ctas, vistos = [], set()
-    els = page.locator("a, button, [role=button]")
+    els = page.locator(SELETOR)
     total = await els.count()
     for i in range(total):
         el = els.nth(i)
@@ -121,6 +158,8 @@ async def listar_ctas(page):
             continue
         if not txt or len(txt) > 60 or not CTA_RE.search(txt):
             continue
+        if re.search(r"whats\s?app", txt, re.I):
+            continue  # canal externo: não dá para seguir a jornada
         href = await el.get_attribute("href") or ""
         card = await el.evaluate(JS_TEXTO_CARD)
         chave = (txt.lower(), href, card[:120])
@@ -158,7 +197,7 @@ async def registrar_passo(page, jid, n):
 
 
 async def achar_proximo(page):
-    botoes = page.locator("a, button, [role=button], input[type=submit]")
+    botoes = page.locator(SELETOR)
     for i in range(await botoes.count()):
         b = botoes.nth(i)
         try:
@@ -176,14 +215,14 @@ async def achar_proximo(page):
 
 async def seguir_jornada(browser, url_inicio, cta, jid):
     ctx = await browser.new_context(locale="pt-BR", viewport={"width": 1366, "height": 900},
-                                    user_agent="Mozilla/5.0 (X11; Linux x86_64) MapeadorJornadas/1.0")
+                                    user_agent=UA)
     page = await ctx.new_page()
     passos, motivo_fim = [], ""
     try:
         await page.goto(url_inicio, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(PAUSA_SEG * 1000)
         await fechar_banner_cookies(page)
-        el = page.locator("a, button, [role=button]").nth(cta["indice_dom"])
+        el = page.locator(SELETOR).nth(cta["indice_dom"])
 
         # o clique pode abrir nova aba
         try:
@@ -196,9 +235,11 @@ async def seguir_jornada(browser, url_inicio, cta, jid):
         await page.wait_for_timeout(PAUSA_SEG * 1000)
 
         for n in range(1, MAX_PASSOS + 1):
+            await preencher_endereco(page)
             passo = await registrar_passo(page, jid, n)
             passos.append(passo)
-            obrigatorios = [c for c in passo["campos"] if c.endswith("*")]
+            obrigatorios = [c for c in passo["campos"] if c.endswith("*")
+                            and not re.search(r"cep|n[uú]mero|complemento", c, re.I)]
             if obrigatorios:
                 motivo_fim = "formulário pede dados (não preenchido)"
                 break
@@ -280,12 +321,23 @@ async def main(urls):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=HEADLESS, args=["--no-sandbox"])
         for url in urls:
-            ctx = await browser.new_context(locale="pt-BR")
+            ctx = await browser.new_context(locale="pt-BR", user_agent=UA, viewport={"width": 1366, "height": 900})
             page = await ctx.new_page()
             print(f"[+] Lendo cards em {url}")
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
             await page.wait_for_timeout(PAUSA_SEG * 1000)
             await fechar_banner_cookies(page)
+            print(f"    Título da página: {await page.title()!r}")
+            os.makedirs(SAIDA, exist_ok=True)
+            try:
+                await page.screenshot(path=f"{SAIDA}/pagina_inicial.png", full_page=False)
+                print("    Print da página inicial salvo em pagina_inicial.png")
+            except Exception:
+                pass
             # rola a página para carregar cards preguiçosos (lazy load)
             for _ in range(8):
                 await page.mouse.wheel(0, 1500)
@@ -293,6 +345,18 @@ async def main(urls):
             ctas = (await listar_ctas(page))[:MAX_CTAS]
             await ctx.close()
             print(f"    {len(ctas)} CTAs de contratação encontrados")
+            if not ctas:
+                # ajuda a descobrir qual palavra o site usa nos botões
+                ctx2 = await browser.new_context(locale="pt-BR", user_agent=UA)
+                p2 = await ctx2.new_page()
+                await p2.goto(url, wait_until="domcontentloaded", timeout=45000)
+                await p2.wait_for_timeout(PAUSA_SEG * 1000)
+                textos = await p2.locator(SELETOR).evaluate_all(
+                    "els => [...new Set(els.map(e => (e.innerText||e.value||'').trim()).filter(t => t && t.length < 40))]")
+                await ctx2.close()
+                print("    Nenhum botão reconhecido. Textos de botões/links na página:")
+                print("    " + " | ".join(textos[:80]))
+                print("    Dica: adicione a palavra em CTA_EXTRA (variável de ambiente) ou me avise.")
             for cta in ctas:
                 jid += 1
                 t0 = time.time()

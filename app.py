@@ -171,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
 {'<h2>Resumo</h2><table><tr><th>Produto</th><th>Movimento</th><th>Qtd</th></tr>' + tab_resumo + '</table>' if tab_resumo else ''}
 {mermaid}
 <h2>Jornadas</h2>{cards or '<p class="small">Nenhuma ainda.</p>'}
-<h2>Log</h2><pre>{html.escape(log)}</pre>"""
+<h2>Log</h2><pre>{html.escape(log)}</pre>
+{f'<h2>Como o robô viu a página inicial</h2><img src="/f/{rid}/pagina_inicial.png">' if os.path.exists(os.path.join(pasta, "pagina_inicial.png")) else ''}"""
         # não atualiza sozinha se já terminou (para o fluxograma não ficar recarregando)
         self.enviar(pagina(f"Execução {rid}", corpo, atualizar=(st == "rodando")))
 
