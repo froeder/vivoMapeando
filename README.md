@@ -48,13 +48,3 @@ no topo de `mapear_jornadas.py`. Ajuste se o site usar outros termos.
     docker build -t mapeador-jornadas .
     docker run --rm --shm-size=1g -v "$PWD/saida:/app/saida" \
       --entrypoint python mapeador-jornadas mapear_jornadas.py https://www.site.com.br/planos
-
-## Redeploy automático
-
-O Coolify fica só no Tailscale, então o GitHub não consegue avisá-lo a cada push. O `autodeploy.sh` roda no servidor pelo cron, confere o GitHub a cada 5 minutos e chama o Deploy Webhook do Coolify quando há commit novo.
-
-    curl -fsSL https://raw.githubusercontent.com/froeder/vivoMapeando/main/autodeploy.sh -o /root/autodeploy-mapeador.sh
-    sh /root/autodeploy-mapeador.sh instalar
-    nano /root/.mapeador-autodeploy.env   # cole WEBHOOK e TOKEN
-
-Log em `/root/autodeploy-mapeador.log`.
