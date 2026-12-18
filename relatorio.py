@@ -65,6 +65,7 @@ table.mx td{text-align:center;border-radius:8px;padding:10px 4px;font-weight:700
 .filtros button{border:1px solid #d7d0ee;background:#fff;border-radius:999px;padding:6px 12px;margin:3px 4px 3px 0;font-size:.85em;cursor:pointer}
 .filtros button.on{background:#4a2ab8;color:#fff;border-color:#4a2ab8}
 .vazio{color:#6b6880}
+pre.mermaid{background:#fff;margin:0;min-width:600px;text-align:center}
 @media print{.acoes,.filtros{display:none}body{background:#fff}.jornada,.box,.kpi{box-shadow:none;border:1px solid #ddd}}
 """
 
@@ -205,6 +206,22 @@ def gerar(base, rid, embutir=False):
     bloco_paginas = (f'<div class="box"><h2>Páginas da seção <span class="vazio" style="font-weight:400">'
                      f'(jornadas novas em cada uma)</span></h2>{lista_pag}</div>') if lista_pag else ""
 
+    # fluxograma (o mesmo gerado no mapeamento)
+    fluxo = ""
+    try:
+        with open(os.path.join(pasta, "jornadas.mmd"), encoding="utf-8") as f:
+            mmd = f.read()
+        if jornadas and "-->" in mmd:
+            fluxo = (f'<div class="box"><h2>Fluxograma das jornadas</h2>'
+                     f'<div class="vazio" style="font-size:.85em;margin-bottom:8px">Produto | movimento → páginas por onde a jornada passa. '
+                     f'Arraste para os lados para ver tudo.</div>'
+                     f'<div style="overflow-x:auto"><pre class="mermaid">{html.escape(mmd)}</pre></div></div>'
+                     '<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";'
+                     'm.initialize({startOnLoad:true,theme:"base",themeVariables:{primaryColor:"#eeeaf7",'
+                     'primaryBorderColor:"#5b3cc4",lineColor:"#8a84a3",fontFamily:"system-ui"}});</script>')
+    except OSError:
+        pass
+
     # filtros por produto
     filtros = '<div class="filtros"><button class="on" data-f="*">Todas</button>' + "".join(
         f'<button data-f="{html.escape(p)}">{html.escape(_nome(p))}</button>' for p, _ in prod.most_common()) + "</div>"
@@ -252,6 +269,7 @@ def gerar(base, rid, embutir=False):
 <div class="box"><h2>Onde as jornadas param</h2>{_barras(motivos, {})}</div>
 </div>
 {bloco_paginas}
+{fluxo}
 <h2 style="margin:22px 0 4px">Jornadas passo a passo</h2>
 {filtros}
 <div id="lista">{blocos or '<p class="vazio">Nenhuma jornada.</p>'}</div>
